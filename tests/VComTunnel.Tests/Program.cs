@@ -83,6 +83,7 @@ var tests = new List<(string Name, Func<Task> Test)>
     ("missing backing port faults before hub4com", MissingBackingPortFaultsBeforeHub4comAsync),
     ("com0com service backend starts without hub4com", Com0comServiceBackendStartsWithoutHub4comAsync),
     ("com0com service backend restarts after network fault", Com0comServiceBackendRestartsAfterNetworkFaultAsync),
+    ("ensure running serializes competing starts and preserves explicit restart", EnsureRunningSerializesStartsAsync),
     ("restart backoff keeps retrying and limits repeated logs", RestartBackoffKeepsRetryingAndLimitsRepeatedLogsAsync),
     ("com0com service start requests are serialized", Com0comServiceStartRequestsAreSerializedAsync),
     ("starting same endpoint stops prior tunnel", StartingSameEndpointStopsPriorTunnelAsync),
@@ -2924,11 +2925,49 @@ static async Task Com0comServiceBackendRestartsAfterNetworkFaultAsync()
 
     await WaitUntilAsync(() => Volatile.Read(ref starts) >= 2, "com0com service backend restart did not run.");
 
+    var recovered = await orchestrator.StartAsync(id, onlyIfInactive: true);
+    AssertTrue(recovered.State == TunnelRunState.Running && starts == 2,
+        "An ensure-running request must preserve the session created by automatic recovery.");
     var status = orchestrator.GetStatus().Tunnels.Single(t => t.Id == id);
     AssertEqual(TunnelRunState.Running.ToString(), status.State.ToString());
     AssertTrue(
         log.Snapshot().Any(e => e.Message.Contains("Scheduling Com0comService restart", StringComparison.OrdinalIgnoreCase)),
         "com0com service network fault should schedule a restart.");
+}
+
+static async Task EnsureRunningSerializesStartsAsync()
+{
+    using var temp = new TempDir();
+    var mapping = new TunnelMapping
+    {
+        Backend = TunnelBackend.Com0comService,
+        VisiblePort = "COM31",
+        BackingPort = "CNCB31",
+        AutoStart = true
+    };
+    var store = await StoreWithMappingAsync(temp.Path, mapping);
+    var starts = 0;
+    var orchestrator = CreateOrchestratorWithPorts(
+        store, new DependencyDetector([temp.Path], pathOverride: ""),
+        new InMemoryLog(Path.Combine(temp.Path, "logs")), ["COM31", "CNCB31"],
+        com0comServiceSessionFactory: (_, _, faulted) =>
+        {
+            Interlocked.Increment(ref starts);
+            return new FakeManagedTunnelSession(faulted, failAfterStart: null);
+        });
+    var id = (await store.LoadAsync()).Mappings.Single().Id;
+    await Task.WhenAll(orchestrator.StartAutoStartMappingsAsync(),
+        orchestrator.StartAsync(id, onlyIfInactive: true),
+        orchestrator.StartAsync(id, onlyIfInactive: true));
+    AssertTrue(starts == 1, "Concurrent ensure-running and AutoStart must share one session.");
+    var active = await orchestrator.StartAsync(id, onlyIfInactive: true);
+    AssertTrue(active.State == TunnelRunState.Running && starts == 1, "Active session was replaced.");
+    await orchestrator.StartAsync(id);
+    AssertTrue(starts == 2, "Explicit start must still restart an existing session.");
+    orchestrator.Stop(id);
+    await orchestrator.StartAsync(id, onlyIfInactive: true);
+    AssertTrue(starts == 3, "A stopped session should be started.");
+    orchestrator.Stop(id);
 }
 
 static async Task RestartBackoffKeepsRetryingAndLimitsRepeatedLogsAsync()

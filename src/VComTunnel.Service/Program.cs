@@ -227,14 +227,22 @@ internal static class VComTunnelHost
             return Results.Ok(new { saved = mappings.Count });
         });
 
-        app.MapPost("/api/mappings/{id}/start", async (
+        app.MapPost("/api/mappings/{id}/start", (
+            string id, TunnelOrchestrator tunnels, CancellationToken token) =>
+            StartMappingAsync(id, tunnels, token, onlyIfInactive: false));
+        app.MapPost("/api/mappings/{id}/ensure-running", (
+            string id, TunnelOrchestrator tunnels, CancellationToken token) =>
+            StartMappingAsync(id, tunnels, token, onlyIfInactive: true));
+
+        static async Task<IResult> StartMappingAsync(
             string id,
             TunnelOrchestrator tunnels,
-            CancellationToken requestToken) =>
+            CancellationToken requestToken,
+            bool onlyIfInactive)
         {
             try
             {
-                return Results.Ok(await tunnels.StartAsync(id, requestToken));
+                return Results.Ok(await tunnels.StartAsync(id, requestToken, onlyIfInactive));
             }
             catch (KeyNotFoundException ex)
             {
@@ -244,7 +252,7 @@ internal static class VComTunnelHost
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
-        });
+        }
 
         app.MapPost("/api/mappings/{id}/stop", (string id, TunnelOrchestrator tunnels) =>
         {

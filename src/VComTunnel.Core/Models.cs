@@ -128,7 +128,10 @@ public sealed record TunnelStatus(
 public sealed record ServiceStatus(
     DateTimeOffset StartedAt,
     string ConfigPath,
-    IReadOnlyList<TunnelStatus> Tunnels);
+    IReadOnlyList<TunnelStatus> Tunnels)
+{
+    public bool SupportsEnsureRunning => true;
+}
 
 public sealed record SerialTrafficLogStatus(
     string Id,

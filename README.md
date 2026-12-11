@@ -76,6 +76,12 @@ CLI control uses the installed service over an ACL-protected Windows Named Pipe
 without another UAC prompt. Loopback HTTP remains read-only for status and
 inventory compatibility.
 
+For an existing mapping, clients can check `supportsEnsureRunning` in
+`GET /api/status` and call `POST /api/mappings/{id}/ensure-running` over the
+control pipe. Concurrent starts and automatic recovery share the mapping lock.
+An active session is returned as-is. The existing `/start` action can explicitly
+restart the session.
+
 ## Verified Windows GUI State
 
 ![VComTunnel Windows GUI running one com0comHub4com tunnel](docs/images/vcomtunnel-gui-runtime.png)

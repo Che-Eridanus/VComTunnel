@@ -298,7 +298,7 @@ public sealed class TunnelOrchestrator
     {
         try
         {
-            await StartAsync(mapping.Id, cancellationToken).ConfigureAwait(false);
+            await StartAsync(mapping.Id, cancellationToken, onlyIfInactive: true).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -367,31 +367,26 @@ public sealed class TunnelOrchestrator
         return selectedMappings;
     }
 
-    public async Task<TunnelStatus> StartAsync(string id, CancellationToken cancellationToken = default)
-    {
-        return await StartAsync(
-            id,
-            resetRestartBackoff: true,
-            logStartupFailure: true,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<TunnelStatus> StartAsync(
+    public async Task<TunnelStatus> StartAsync(
         string id,
-        bool resetRestartBackoff,
-        bool logStartupFailure,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool onlyIfInactive = false)
     {
         var mappingLock = GetMappingLock(id);
         await mappingLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (resetRestartBackoff)
+            if (onlyIfInactive && _tunnels.TryGetValue(id, out var tunnel))
             {
-                ResetRestartBackoff(id);
+                var status = tunnel.ToStatus();
+                if (status.State is TunnelRunState.Starting or TunnelRunState.Running)
+                {
+                    return status;
+                }
             }
 
-            return await StartCoreAsync(id, cancellationToken, logStartupFailure).ConfigureAwait(false);
+            ResetRestartBackoff(id);
+            return await StartCoreAsync(id, cancellationToken, logStartupFailure: true).ConfigureAwait(false);
         }
         finally
         {
@@ -1287,21 +1282,23 @@ public sealed class TunnelOrchestrator
         _ = Task.Run(async () =>
         {
             await Task.Delay(backoff.Delay);
-            if (GetRestartVersion(mapping.Id) != restartVersion)
-            {
-                return;
-            }
-
+            var mappingLock = GetMappingLock(mapping.Id);
+            await mappingLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                await StartAsync(
-                    mapping.Id,
-                    resetRestartBackoff: false,
-                    logStartupFailure: false).ConfigureAwait(false);
+                // A manual start or stop may have won the lock during the backoff.
+                if (GetRestartVersion(mapping.Id) == restartVersion)
+                {
+                    await StartCoreAsync(mapping.Id, CancellationToken.None, logStartupFailure: false).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
                 _log.Error(mapping.Name, $"{backendName} restart failed: {ex.Message}");
+            }
+            finally
+            {
+                mappingLock.Release();
             }
         });
     }
