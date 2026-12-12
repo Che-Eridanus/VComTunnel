@@ -1349,7 +1349,7 @@ public sealed class Com0comServiceTunnelSession : IManagedTunnelSession
             ? $" Mapping expects {mapping.VisiblePort} <-> {mapping.BackingPort}."
             : "";
         var createHint = !string.IsNullOrWhiteSpace(mapping.BackingPort)
-            ? $" If the pair is missing, create it first: setupc.exe {Com0comSetupManager.BuildInstallArguments(mapping.VisiblePort, mapping.BackingPort)}."
+            ? $" If the pair is missing, create it first: {Com0comSetupManager.BuildCreateHint(mapping)}."
             : "";
         var busyHint = exception.NativeErrorCode == 5
             ? " ERROR 5 usually means the backing port is already open by another mapping, hub4com/com2tcp, or a serial tool; stop that process and retry."

@@ -171,10 +171,11 @@ internal static class VComTunnelCtl
     private static async Task<int> PairAsync(string[] args)
     {
         var action = args.FirstOrDefault()?.ToLowerInvariant() ?? "help";
+        var mappingId = Uri.EscapeDataString(args.Skip(1).FirstOrDefault() ?? "");
         return action switch
         {
-            "create" => await PairPlanAsync($"/api/com0com/mappings/{args.Skip(1).FirstOrDefault()}/create"),
-            "create-plan" => await PairPlanAsync($"/api/com0com/mappings/{args.Skip(1).FirstOrDefault()}/create-plan"),
+            "create" => await PairPlanAsync($"/api/com0com/mappings/{mappingId}/create"),
+            "create-plan" => await PairPlanAsync($"/api/com0com/mappings/{mappingId}/create-plan"),
             "remove" => await PairPlanAsync($"/api/com0com/pairs/{args.Skip(1).FirstOrDefault()}/remove"),
             "remove-plan" => await PairPlanAsync($"/api/com0com/pairs/{args.Skip(1).FirstOrDefault()}/remove-plan"),
             _ => PairHelp()
@@ -251,7 +252,13 @@ internal static class VComTunnelCtl
         {
             try
             {
-                var response = await client.PostAsync(path, null);
+                if (await CheckPairCreationAsync(client, "POST", path) is { } refusal)
+                {
+                    Console.WriteLine(refusal);
+                    return 2;
+                }
+
+                using var response = await client.PostAsync(path, null);
                 Console.WriteLine(await response.Content.ReadAsStringAsync());
                 return response.IsSuccessStatusCode ? 0 : 2;
             }
@@ -260,6 +267,36 @@ internal static class VComTunnelCtl
                 Console.WriteLine($"Service is not reachable at {serviceBaseUrl}: {ex.Message}");
                 return 2;
             }
+        }
+    }
+
+    // The CLI and the desktop control broker can be newer than the installed service.
+    // A legacy create would run a global driver update even for a single new pair.
+    private static async Task<string?> CheckPairCreationAsync(HttpClient client, string method, string path)
+    {
+        if (method != "POST" || !path.StartsWith("/api/com0com/mappings/", StringComparison.OrdinalIgnoreCase)
+            || !path.EndsWith("/create", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        using var response = await client.PostAsync(path + "-plan", null);
+        if (!response.IsSuccessStatusCode)
+        {
+            var error = await response.Content.ReadAsStringAsync();
+            return string.IsNullOrWhiteSpace(error) ? ErrorJson("Could not read the com0com creation plan.") : error;
+        }
+
+        try
+        {
+            var plan = await response.Content.ReadFromJsonAsync<SetupcCommandPlan>();
+            return plan?.Arguments?.StartsWith("--no-update install ", StringComparison.Ordinal) == true
+                ? null
+                : ErrorJson("Update VComTunnel.Service before creating a pair to avoid reloading existing ports.");
+        }
+        catch (JsonException)
+        {
+            return ErrorJson("Invalid com0com creation plan. No pair was created.");
         }
     }
 
@@ -321,6 +358,11 @@ internal static class VComTunnelCtl
             }
             try
             {
+                if (await CheckPairCreationAsync(client, method, path) is { } refusal)
+                {
+                    return WriteControlResult(options.ResultFile, refusal, 2);
+                }
+
                 using var response = await client.SendAsync(request);
                 var responseText = await response.Content.ReadAsStringAsync();
                 if (string.IsNullOrWhiteSpace(responseText))
@@ -848,7 +890,7 @@ internal static class VComTunnelCtl
         vcomtunnelctl commands:
           diagnose                 Check com0com, hub4com, optional legacy com2tcp-rfc2217, pnputil
           init-config              Create a sample multi-mapping config
-          create-hints             Print setupc.exe commands for com0com pairs
+          create-hints             Print service commands for creating com0com pairs
           status                   Read /api/status from the local service
           dependencies             Read /api/dependencies from the local service
           mappings                 Read /api/mappings from the local service
@@ -857,7 +899,7 @@ internal static class VComTunnelCtl
           wireless-serial list     List WirelessSerial endpoints used for MAC-to-COM binding
           control-request          Send a validated local /api/ control request
           pair create <id>         Ask service to create one mapping's com0com pair
-          pair create-plan <id>    Print setupc plan for one mapping
+          pair create-plan <id>    Preview registration only. Use pair create to bind the driver.
           pair remove <n>          Ask service to remove com0com pair number n
           pair remove-plan <n>     Print setupc remove plan for pair number n
           kmdf list                List VComTunnel KMDF COM ports

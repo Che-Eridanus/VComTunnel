@@ -148,7 +148,12 @@ Backing     = CNCB27
 `Visible COM` 是给 esptool、串口终端、IDE 等工具打开的端口；`Backing` 是
 VComTunnel 或 hub4com 消费的另一端。
 
-GUI 的 COM 端口面板可以查看、创建和删除 com0com pair。CLI 可以生成计划：
+在 Windows 上保存映射后，可从 GUI 的 COM 端口面板创建端口对，或运行
+`VComTunnel.Cli.exe pair create <mappingId>`。服务通过 `--no-update` 注册端口对，
+核对硬件 ID 和两端名称后，只为唯一的新增设备绑定已安装的驱动。
+创建和等待两端就绪共用 90 秒，失败时不会回退到全局更新。
+
+以下命令可查看创建提示和操作计划。`create-plan` 仅预览注册步骤，单独运行计划中的命令无法保证两端就绪。
 
 ```powershell
 vcomtunnelctl create-hints

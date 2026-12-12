@@ -96,6 +96,10 @@ var tests = new List<(string Name, Func<Task> Test)>
     ("stale stopped session fault is ignored", StaleStoppedSessionFaultIsIgnoredAsync),
     ("com0com service backing open diagnostics", () => Task.Run(Com0comServiceBackingOpenDiagnostics)),
     ("com0com create and remove plans", Com0comCreateAndRemovePlansAsync),
+    ("com0com create waits for its complete pair without updating active devices", Com0comCreateWaitsForTargetAsync),
+    ("com0com create fails without retry on timeout, setupc failure or cancellation", Com0comCreateFailureAsync),
+    ("com0com create rejects ambiguous, wrong or reused device identities", Com0comRejectUncertainBusAsync),
+    ("com0com binding failure only removes its inactive registration", Com0comBindingFailureAsync),
     ("com0com mapping reset plan is scoped to its pair", Com0comMappingResetPlanIsScopedAsync),
     ("KMDF mapping reports startup fault", KmdfMappingReportsStartupFaultAsync),
     ("KMDF session restarts after network fault", KmdfSessionRestartsAfterNetworkFaultAsync),
@@ -1095,10 +1099,10 @@ static void Com0comCreateHints()
     var mapping = new TunnelMapping { Name = "A", VisiblePort = "COM12", BackingPort = "CNCB12" };
     var builder = new Hub4comCommandBuilder(new DependencyDetector());
     var hint = builder.BuildCom0comCreateHint(mapping);
-    AssertEqual("setupc.exe install PortName=COM12,EmuBR=no,EmuOverrun=no PortName=CNCB12,EmuBR=no,EmuOverrun=no", hint);
+    AssertEqual($"VComTunnel.Cli.exe pair create {mapping.Id}", hint);
 
     var serviceHint = builder.BuildCom0comCreateHint(mapping with { Backend = TunnelBackend.Com0comService });
-    AssertEqual("setupc.exe install PortName=COM12,EmuBR=no,EmuOverrun=no PortName=CNCB12,EmuBR=no,EmuOverrun=no", serviceHint);
+    AssertEqual($"VComTunnel.Cli.exe pair create {mapping.Id}", serviceHint);
 }
 
 static void Com0comServiceMapsPeerModemSignals()
@@ -3620,7 +3624,7 @@ static void Com0comServiceBackingOpenDiagnostics()
         mapping,
         new SerialPortOpenException("CNCB27", @"\\.\CNCB27", 2, "open"));
     AssertStringContains(notFound, "ERROR 2");
-    AssertStringContains(notFound, "setupc.exe install PortName=COM27,EmuBR=no,EmuOverrun=no PortName=CNCB27,EmuBR=no,EmuOverrun=no");
+    AssertStringContains(notFound, $"VComTunnel.Cli.exe pair create {mapping.Id}");
 
     var accessDenied = Com0comServiceTunnelSession.BuildBackingPortOpenError(
         mapping,
@@ -3808,6 +3812,187 @@ static async Task KmdfPermanentDriverFaultDoesNotRestartAsync()
         "Permanent KMDF driver errors must not schedule restart.");
 }
 
+static async Task<Com0comSetupManager> Com0comCreateFixtureAsync(TempDir temp, Func<IReadOnlyList<Com0comPairInfo>> readPairs)
+{
+    CreateFakeDependencies(temp.Path);
+    var store = new ConfigStore(Path.Combine(temp.Path, "config.json"));
+    await store.SaveAsync(new VComTunnelConfig
+    {
+        Mappings = [new TunnelMapping
+        {
+            Id = "target", Backend = TunnelBackend.Com0comService,
+            VisiblePort = "COM31", BackingPort = "CNCB31"
+        }]
+    });
+    return new Com0comSetupManager(store, new DependencyDetector([temp.Path], pathOverride: ""),
+        new ObservedPairInventory(readPairs));
+}
+
+static async Task Com0comCreateWaitsForTargetAsync()
+{
+    using var temp = new TempDir();
+    var devices = new TestCom0comDeviceSetup();
+    var existing = new Com0comPairInfo(2, "COM32", "CNCB32", null, null, true);
+    var calls = 0;
+    var reads = 0;
+    var manager = await Com0comCreateFixtureAsync(temp, () =>
+    {
+        if (calls == 0)
+        {
+            return [existing];
+        }
+
+        // A half-pair or names on different pairs must not be accepted.
+        return ++reads switch
+        {
+            1 => [existing, new(5, "COM31", null, null, null, false)],
+            2 => [existing, new(5, "COM31", "CNCB99", null, null, true), new(6, "COM99", "CNCB31", null, null, true)],
+            _ => [existing, new(5, "cncb31", "com31", null, null, true)]
+        };
+    });
+
+    var result = await manager.CreatePairAsync("target", (plan, _) =>
+    {
+        calls++;
+        AssertEqual("--no-update install PortName=COM31,EmuBR=no,EmuOverrun=no PortName=CNCB31,EmuBR=no,EmuOverrun=no", plan.Arguments);
+        return Task.FromResult(new SetupcCommandRunResult(true, 0, null, plan.Description));
+    }, TimeSpan.FromSeconds(5), devices);
+    AssertTrue(devices.Binds.SequenceEqual([TestCom0comDeviceSetup.New]) && devices.Removes.Count == 0,
+        "Only the new instance should be bound, regardless of its instance suffix.");
+    AssertTrue(result.Ok && result.ExitCode == 0 && reads == 3 && calls == 1,
+        "Create must wait for both endpoints on the same pair without rerunning setupc.");
+}
+
+static async Task Com0comCreateFailureAsync()
+{
+    using var temp = new TempDir();
+    var calls = 0;
+    var existing = new Com0comPairInfo(2, "COM32", "CNCB32", null, null, true);
+    var manager = await Com0comCreateFixtureAsync(temp, () => [existing]);
+    var failure = new SetupcCommandRunResult(false, 1, "setupc rejected install", "create");
+    var failed = await manager.CreatePairAsync("target", (_, _) =>
+    {
+        calls++;
+        return Task.FromResult(failure);
+    }, TimeSpan.FromSeconds(1), new TestCom0comDeviceSetup());
+    AssertTrue(failed == failure && calls == 1, "Do not retry with a driver update on setupc failure.");
+
+    var timeout = await manager.CreatePairAsync("target", (plan, _) =>
+    {
+        calls++;
+        return Task.FromResult(new SetupcCommandRunResult(true, 0, null, plan.Description));
+    }, TimeSpan.FromMilliseconds(150), new TestCom0comDeviceSetup());
+    AssertTrue(!timeout.Ok && timeout.ExitCode == 0 && calls == 2, "A missing pair must fail even when setupc succeeded.");
+    AssertStringContains(timeout.Error!, "timed out");
+    AssertStringContains(timeout.Error!, "COM31 <-> CNCB31");
+
+    var readsAfterExit = 0;
+    var slow = await Com0comCreateFixtureAsync(temp, () =>
+    {
+        if (calls > 2)
+        {
+            readsAfterExit++;
+        }
+        return [existing];
+    });
+    var spent = await slow.CreatePairAsync("target", async (plan, token) =>
+    {
+        calls++;
+        await Task.Delay(40, token);
+        return new SetupcCommandRunResult(true, 0, null, plan.Description);
+    }, TimeSpan.FromMilliseconds(10), new TestCom0comDeviceSetup());
+    AssertTrue(!spent.Ok && readsAfterExit == 0 && calls == 3, "Readiness must not get a second timeout after setupc.");
+
+    using var cancel = new CancellationTokenSource();
+    var canceledDevices = new TestCom0comDeviceSetup();
+    try
+    {
+        await manager.CreatePairAsync("target", (plan, _) =>
+        {
+            calls++;
+            cancel.Cancel();
+            return Task.FromResult(new SetupcCommandRunResult(true, 0, null, plan.Description));
+        }, TimeSpan.FromSeconds(1), canceledDevices, cancel.Token);
+        throw new Exception("Cancellation must be propagated.");
+    }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+    {
+        AssertTrue(calls == 4, "Cancellation must not cause another setupc call.");
+        AssertTrue(canceledDevices.Binds.Count == 0 && canceledDevices.Removes.Count == 0,
+            "Canceled registration must not start a driver operation.");
+    }
+}
+
+static async Task Com0comRejectUncertainBusAsync()
+{
+    using var temp = new TempDir();
+    var manager = await Com0comCreateFixtureAsync(temp, () => []);
+    var added = TestCom0comDeviceSetup.New;
+    var old = TestCom0comDeviceSetup.Old;
+    Com0comBus[][] snapshots =
+    [
+        [old],
+        [old, added, added with { InstanceId = @"ROOT\COM0COM\0012" }],
+        [old, added with { PortB = "CNCB99" }],
+        [old, added with { IsCom0com = false }],
+        [old, added with { PairNumber = old.PairNumber }],
+        [added with { InstanceId = old.InstanceId }]
+    ];
+    foreach (var snapshot in snapshots)
+    {
+        var devices = new TestCom0comDeviceSetup { After = snapshot };
+        try
+        {
+            await manager.CreatePairAsync("target", TestCom0comDeviceSetup.Register, TimeSpan.FromSeconds(2), devices);
+            throw new Exception("An uncertain device must not be accepted.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            AssertStringContains(ex.Message, "unique new com0com device");
+            AssertTrue(devices.Binds.Count == 0 && devices.Removes.Count == 0, "Never change an uncertain device.");
+        }
+    }
+}
+
+static async Task Com0comBindingFailureAsync()
+{
+    using var temp = new TempDir();
+    var added = TestCom0comDeviceSetup.New;
+    var old = TestCom0comDeviceSetup.Old;
+    foreach (var mode in new[] { "unbound", "changed", "active", "partial", "cleanup-failed" })
+    {
+        var devices = new TestCom0comDeviceSetup { Failure = mode };
+        var manager = await Com0comCreateFixtureAsync(temp, () =>
+            mode == "partial" && devices.Binds.Count > 0 ? [new(5, "COM31", null, null, null, false)] : []);
+        try
+        {
+            await manager.CreatePairAsync("target", TestCom0comDeviceSetup.Register, TimeSpan.FromSeconds(2), devices);
+            throw new Exception("A failed binding must not succeed.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            AssertStringContains(ex.Message, "binding rejected");
+            if (mode == "cleanup-failed")
+            {
+                AssertStringContains(ex.Message, "Cleanup failed");
+            }
+        }
+        AssertTrue(devices.Binds.SequenceEqual([added]), "Do not retry the driver operation.");
+        AssertTrue(mode is "unbound" or "cleanup-failed" ? devices.Removes.SequenceEqual([added]) : devices.Removes.Count == 0,
+            $"Unexpected cleanup in {mode}.");
+    }
+
+    var ready = new TestCom0comDeviceSetup { After = [old, added with { Bound = true }] };
+    var registered = false;
+    var active = await Com0comCreateFixtureAsync(temp, () => registered ? [new(5, "COM31", "CNCB31", null, null, true)] : []);
+    var result = await active.CreatePairAsync("target", (plan, token) =>
+    {
+        registered = true;
+        return TestCom0comDeviceSetup.Register(plan, token);
+    }, TimeSpan.FromSeconds(2), ready);
+    AssertTrue(result.Ok && ready.Binds.Count == 0 && ready.Removes.Count == 0, "Do not rebind a device Windows already started.");
+}
+
 static async Task Com0comCreateAndRemovePlansAsync()
 {
     using var temp = new TempDir();
@@ -3838,11 +4023,11 @@ static async Task Com0comCreateAndRemovePlansAsync()
         new FakeComPortInventory(["COM28", "CNCB28"], [new Com0comPairInfo(2, "COM28", "CNCB28", @"\Device\com0com12", @"\Device\com0com22", true)]));
 
     var create = await manager.BuildCreatePlanAsync("hub");
-    AssertEqual("install PortName=COM29,EmuBR=no,EmuOverrun=no PortName=CNCB29,EmuBR=no,EmuOverrun=no", create.Arguments);
+    AssertEqual("--no-update install PortName=COM29,EmuBR=no,EmuOverrun=no PortName=CNCB29,EmuBR=no,EmuOverrun=no", create.Arguments);
     AssertTrue(create.RequiresElevation, "setupc plans should require elevation.");
 
     var serviceCreate = await manager.BuildCreatePlanAsync("svc");
-    AssertEqual("install PortName=COM30,EmuBR=no,EmuOverrun=no PortName=CNCB30,EmuBR=no,EmuOverrun=no", serviceCreate.Arguments);
+    AssertEqual("--no-update install PortName=COM30,EmuBR=no,EmuOverrun=no PortName=CNCB30,EmuBR=no,EmuOverrun=no", serviceCreate.Arguments);
 
     var remove = manager.BuildRemovePlan(2);
     AssertStringContains(remove.Arguments, "remove 2");
@@ -5287,6 +5472,43 @@ internal sealed class FakeKmdfTunnelSession : IKmdfTunnelSession
             State = TunnelRunState.Stopped;
         }
     }
+}
+
+internal sealed class TestCom0comDeviceSetup : ICom0comDeviceSetup
+{
+    public static readonly Com0comBus Old = new(@"ROOT\COM0COM\0002", 2, "COM32", "CNCB32", true, true);
+    public static readonly Com0comBus New = new(@"ROOT\COM0COM\0011", 5, "COM31", "CNCB31", true, false);
+    public IReadOnlyList<Com0comBus> After { get; set; } = [Old, New];
+    public List<Com0comBus> Binds { get; } = [];
+    public List<Com0comBus> Removes { get; } = [];
+    public string? Failure { get; init; }
+    private int _reads;
+
+    public static Task<SetupcCommandRunResult> Register(SetupcCommandPlan plan, CancellationToken token) =>
+        Task.FromResult(new SetupcCommandRunResult(true, 0, null, plan.Description));
+
+    public IReadOnlyList<Com0comBus> Snapshot() => _reads++ == 0 ? [Old] : After;
+
+    public bool Bind(Com0comBus device, CancellationToken token)
+    {
+        Binds.Add(device);
+        if (Failure is null) return false;
+        if (Failure == "active") After = [Old, New with { Bound = true }];
+        if (Failure == "changed") After = [Old, New with { PortB = "CNCB88" }];
+        throw new System.ComponentModel.Win32Exception(5, "binding rejected");
+    }
+
+    public void RemoveUnbound(Com0comBus device)
+    {
+        Removes.Add(device);
+        if (Failure == "cleanup-failed") throw new IOException("test removal error");
+    }
+}
+
+internal sealed class ObservedPairInventory(Func<IReadOnlyList<Com0comPairInfo>> readPairs) : IComPortInventory
+{
+    public IReadOnlyList<string> GetRegisteredPortNames() => throw new NotSupportedException();
+    public IReadOnlyList<Com0comPairInfo> GetCom0comPairs() => readPairs();
 }
 
 internal sealed class FakeComPortInventory : IComPortInventory

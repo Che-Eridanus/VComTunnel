@@ -2097,34 +2097,10 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var response = await _client.PostAsync($"/api/com0com/mappings/{row.Id}/create-plan", null);
-            var body = await response.Content.ReadAsStringAsync();
-            if (!response.IsSuccessStatusCode)
-            {
-                SetStatus(TF("Status.CreatePairFailed", ExtractError(body)), "error");
-                return;
-            }
-
-            var plan = JsonSerializer.Deserialize<SetupcCommandPlan>(body, JsonOptions);
-            if (plan is null)
-            {
-                SetStatus(T("Status.CreatePairEmptyPlan"), "error");
-                return;
-            }
-
-            if (!await RunSetupcPlanAsync(plan, TimeSpan.FromSeconds(60)))
-            {
-                return;
-            }
-
-            SetStatus(T("Status.WaitingPairAppear"));
-            if (await WaitForPairAsync(row, TimeSpan.FromSeconds(45)))
+            if (await CreateCom0comPairAsync(row))
             {
                 SetStatus(TF("Status.CreatedPair", row.VisiblePort, row.BackingPort));
-                return;
             }
-
-            SetStatus(T("Status.PairCreationNotDetected"), "warn");
         }
         catch (Exception ex)
         {
@@ -2309,30 +2285,52 @@ public partial class MainWindow : Window
             return false;
         }
 
-        var response = await _client.PostAsync($"/api/com0com/mappings/{row.Id}/create-plan", null);
-        var body = await response.Content.ReadAsStringAsync();
-        if (!response.IsSuccessStatusCode)
+        if (!await CreateCom0comPairAsync(row))
         {
-            SetStatus(TF("Status.CreatePairFailed", ExtractError(body)), "error");
             return false;
         }
 
-        var plan = JsonSerializer.Deserialize<SetupcCommandPlan>(body, JsonOptions);
+        SetStatus(TF("Status.CreatedPairStarting", row.VisiblePort, row.BackingPort));
+        return true;
+    }
+
+    private async Task<bool> CreateCom0comPairAsync(MappingRow row)
+    {
+        var mappingPath = $"/api/com0com/mappings/{row.Id}";
+        using var preflight = await _client.PostAsync($"{mappingPath}/create-plan", null);
+        var planBody = await preflight.Content.ReadAsStringAsync();
+        if (!preflight.IsSuccessStatusCode)
+        {
+            SetStatus(TF("Status.CreatePairFailed", ExtractError(planBody)), "error");
+            return false;
+        }
+
+        var plan = JsonSerializer.Deserialize<SetupcCommandPlan>(planBody, JsonOptions);
         if (plan is null)
         {
             SetStatus(T("Status.CreatePairEmptyPlan"), "error");
             return false;
         }
 
-        if (!await RunSetupcPlanAsync(plan, TimeSpan.FromSeconds(60)))
+        // Older services use plain install, which updates all com0com devices.
+        if (plan.Arguments?.StartsWith("--no-update install ", StringComparison.Ordinal) != true)
         {
+            SetStatus(T("Status.CreatePairRequiresServiceUpdate"), "error");
             return false;
         }
 
         SetStatus(T("Status.WaitingPairAppear"));
-        if (await WaitForPairAsync(row, TimeSpan.FromSeconds(45)))
+        using var response = await _client.PostAsync($"{mappingPath}/create", null);
+        var body = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode || JsonSerializer.Deserialize<SetupcCommandRunResult>(body, JsonOptions)?.Ok != true)
         {
-            SetStatus(TF("Status.CreatedPairStarting", row.VisiblePort, row.BackingPort));
+            SetStatus(TF("Status.CreatePairFailed", ExtractError(body)), "error");
+            return false;
+        }
+
+        var pairs = await RefreshComPairsListAsync(updateDetails: true);
+        if (pairs.Any(pair => pair.IsComplete && PairMatchesMapping(pair, row)))
+        {
             return true;
         }
 
@@ -2679,22 +2677,6 @@ public partial class MainWindow : Window
 
     private static string CollapseWhitespace(string text) =>
         string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-
-    private async Task<bool> WaitForPairAsync(MappingRow row, TimeSpan timeout)
-    {
-        var deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(2));
-            var pairs = await RefreshComPairsListAsync(updateDetails: true);
-            if (pairs.Any(pair => PairMatchesMapping(pair, row)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
 
     private async Task PollCom0comPairsAfterSetupcAsync(int? removedPairNumber = null)
     {

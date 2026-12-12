@@ -376,6 +376,13 @@ RTS/DTR/BREAK and line-control changes can reach the target. It also means the
 hub4com path no longer has VComTunnel's startup-only suppression hook; validate
 it on hardware that can tolerate the initial line state.
 
+To create a Windows pair, save the mapping and use the GUI or
+`VComTunnel.Cli.exe pair create <mappingId>`. The service registers the pair
+with `--no-update`, identifies the new device by its hardware ID and both port
+names, then binds the installed driver to that device alone. The 90-second
+budget includes waiting for both endpoints. The service never falls back to
+a global driver update. `pair create-plan` previews registration only.
+
 Every com0com pair created or repaired by VComTunnel uses
 `EmuBR=no,EmuOverrun=no` on both the visible and backing endpoints. The remote
 UART is the only physical baud-rate clock; com0com must forward bytes with

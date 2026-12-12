@@ -41,7 +41,7 @@ public sealed class Hub4comCommandBuilder
             return "No com0com pair is needed for KMDF mappings.";
         }
 
-        return $"setupc.exe {Com0comSetupManager.BuildInstallArguments(mapping.VisiblePort, mapping.BackingPort)}";
+        return Com0comSetupManager.BuildCreateHint(mapping);
     }
 
     private static string BuildNoControlLineArgs(TunnelMapping mapping)

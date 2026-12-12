@@ -16,6 +16,7 @@ public sealed class Com0comSetupManager
     private readonly DependencyDetector _dependencyDetector;
     private readonly IComPortInventory _comPortInventory;
     private readonly Func<string, bool> _endpointOptionsReliable;
+    private readonly SemaphoreSlim _createLock = new(1, 1);
 
     public Com0comSetupManager(
         ConfigStore configStore,
@@ -31,12 +32,24 @@ public sealed class Com0comSetupManager
 
     public IReadOnlyList<Com0comPairInfo> GetPairs() => _comPortInventory.GetCom0comPairs();
 
+    // Plain install updates every ROOT\COM0COM device, including open ports.
+    // Register first, then bind the preinstalled driver to just the new instance.
     internal static string BuildInstallArguments(string visiblePort, string backingPort) =>
-        $"install PortName={visiblePort},{VisiblePortOptions} PortName={backingPort},{BackingPortOptions}";
+        $"--no-update install PortName={visiblePort},{VisiblePortOptions} PortName={backingPort},{BackingPortOptions}";
 
-    public async Task<SetupcCommandPlan> BuildCreatePlanAsync(string mappingId, CancellationToken cancellationToken = default)
+    internal static string BuildCreateHint(TunnelMapping mapping) =>
+        mapping.Id.Length > 0 && mapping.Id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')
+            ? $"VComTunnel.Cli.exe pair create {mapping.Id}"
+            : "Create the pair from the saved mapping in VComTunnel";
+
+    public async Task<SetupcCommandPlan> BuildCreatePlanAsync(string mappingId, CancellationToken cancellationToken = default) =>
+        (await PrepareCreateAsync(mappingId, cancellationToken).ConfigureAwait(false)).Plan;
+
+    private async Task<(TunnelMapping Mapping, SetupcCommandPlan Plan)> PrepareCreateAsync(
+        string mappingId,
+        CancellationToken cancellationToken)
     {
-        var mapping = await GetMappingAsync(mappingId, cancellationToken);
+        var mapping = await GetMappingAsync(mappingId, cancellationToken).ConfigureAwait(false);
         if (mapping.Backend is not (TunnelBackend.Com0comHub4com or TunnelBackend.Com0comService))
         {
             throw new InvalidOperationException("Only com0com mappings can create com0com pairs.");
@@ -52,15 +65,136 @@ public sealed class Com0comSetupManager
             throw new InvalidOperationException($"com0com pair {mapping.VisiblePort} <-> {mapping.BackingPort} already exists.");
         }
 
-        return BuildPlan(
+        var plan = BuildPlan(
             BuildInstallArguments(mapping.VisiblePort, mapping.BackingPort),
-            $"Create com0com pair {mapping.VisiblePort} <-> {mapping.BackingPort}");
+            $"Register com0com pair {mapping.VisiblePort} <-> {mapping.BackingPort} (the service must also bind its driver)");
+        return (mapping, plan);
     }
 
-    public async Task<SetupcCommandRunResult> CreatePairAsync(string mappingId, CancellationToken cancellationToken = default)
+    public Task<SetupcCommandRunResult> CreatePairAsync(string mappingId, CancellationToken cancellationToken = default)
     {
-        var plan = await BuildCreatePlanAsync(mappingId, cancellationToken).ConfigureAwait(false);
-        return await RunPlanAsync(plan, cancellationToken).ConfigureAwait(false);
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("Creating com0com pairs requires Windows.");
+        }
+
+        return CreatePairAsync(mappingId, RunPlanAsync, SetupcRunTimeout, new WindowsCom0comDeviceSetup(), cancellationToken);
+    }
+
+    internal async Task<SetupcCommandRunResult> CreatePairAsync(
+        string mappingId,
+        Func<SetupcCommandPlan, CancellationToken, Task<SetupcCommandRunResult>> runPlan,
+        TimeSpan timeout,
+        ICom0comDeviceSetup devices,
+        CancellationToken cancellationToken = default)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(timeout);
+        var token = budget.Token;
+        string target = mappingId;
+        string stage = "registration";
+        int? exitCode = null;
+
+        async Task<SetupcCommandRunResult> CreateAsync()
+        {
+            // Serialize the before/after snapshots. Keep the lock until the native
+            // call finishes even if the client stops waiting for its response.
+            await _createLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var (mapping, plan) = await PrepareCreateAsync(mappingId, token).ConfigureAwait(false);
+                target = $"{mapping.VisiblePort} <-> {mapping.BackingPort}";
+                var before = devices.Snapshot();
+                token.ThrowIfCancellationRequested();
+                var result = await runPlan(plan, token).ConfigureAwait(false);
+                exitCode = result.ExitCode;
+                token.ThrowIfCancellationRequested();
+                if (!result.Ok)
+                {
+                    return result;
+                }
+
+                stage = "driver binding";
+                var device = ResolveNewBus(before, devices.Snapshot(), mapping);
+                if (!device.Bound)
+                {
+                    var reboot = await Task.Run(() => BindNewDevice(devices, device, token), token).ConfigureAwait(false);
+                    if (reboot)
+                    {
+                        return result with { Ok = false, Error = $"Windows requires a restart to finish binding {target}." };
+                    }
+                }
+
+                stage = "waiting for both ports";
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (GetPairs().Any(pair => pair.PairNumber == device.PairNumber
+                        && pair.IsComplete && PairMatchesMapping(pair, mapping)))
+                    {
+                        return result;
+                    }
+
+                    await Task.Delay(200, token).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _createLock.Release();
+            }
+        }
+
+        try
+        {
+            return await CreateAsync().WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new(false, exitCode, $"Creating {target} timed out during {stage} after {timeout.TotalSeconds:0.###} seconds. Check the com0com driver and pair status.", target);
+        }
+    }
+
+    private static Com0comBus ResolveNewBus(
+        IReadOnlyList<Com0comBus> before, IReadOnlyList<Com0comBus> after, TunnelMapping mapping)
+    {
+        var added = after.Where(device => !before.Any(old =>
+            string.Equals(old.InstanceId, device.InstanceId, StringComparison.OrdinalIgnoreCase))).ToArray();
+        if (added.Length != 1 || !added[0].IsCom0com || added[0].PairNumber < 0
+            || before.Any(old => old.PairNumber == added[0].PairNumber)
+            || !string.Equals(added[0].PortA, mapping.VisiblePort, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(added[0].PortB, mapping.BackingPort, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Cannot identify a unique new com0com device for {mapping.VisiblePort} <-> {mapping.BackingPort}. No driver was updated.");
+        }
+
+        return added[0];
+    }
+
+    private bool BindNewDevice(ICom0comDeviceSetup devices, Com0comBus device, CancellationToken token)
+    {
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            return devices.Bind(device, token);
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            var error = $"Could not bind {device.PortA} <-> {device.PortB} ({device.InstanceId}): {ex.Message}";
+            try
+            {
+                if (devices.Snapshot().Contains(device) && !GetPairs().Any(p => p.PairNumber == device.PairNumber))
+                {
+                    devices.RemoveUnbound(device);
+                }
+            }
+            catch (Exception cleanup)
+            {
+                error += $" Cleanup failed: {cleanup.Message}";
+            }
+
+            throw new InvalidOperationException(error, ex);
+        }
     }
 
     public async Task<SetupcCommandPlan> BuildRestartPairPlanAsync(
